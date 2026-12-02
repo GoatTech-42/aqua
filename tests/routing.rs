@@ -138,6 +138,7 @@ fn provider(id: &str, url: &str, status: Status, models: Vec<(&str, &str, Option
             })
             .collect(),
         status,
+        alias_eligible: true,
     }
 }
 
@@ -1862,4 +1863,99 @@ fn terminal_429_precedence_does_not_depend_on_provider_order() {
         "upstream error text must never reach the client: {raw}");
     assert_eq!(p1.hits.load(Ordering::SeqCst), 1, "the 429 provider was tried exactly once");
     assert_eq!(p2.hits.load(Ordering::SeqCst), 1, "the 500 provider was tried exactly once");
+}
+
+// ---------- config-defined providers: alias_eligible ----------
+
+fn explicit_only(mut p: Provider) -> Provider {
+    p.alias_eligible = false;
+    p
+}
+
+// shortlist model "shared" is carried by an alias-eligible provider (a) and by
+// an explicit-only provider (sb) that also carries its own model id "sb-model".
+fn alias_fixture(a_reply: fn(&Recorded) -> MockReply) -> (Mock, Mock, Running) {
+    let a = mock_upstream(a_reply);
+    let sb = mock_upstream(|_| json_reply(chat_json("sb-real", "from-sb")));
+    let srv = serve(config(
+        vec![
+            // listed first so a missing alias filter would pick it
+            explicit_only(provider("sb", &sb.url, Status::Personal, vec![("shared", "sb/shared", None), ("sb-model", "sb/upstream", None)])),
+            provider("a", &a.url, Status::Personal, vec![("shared", "a/shared", None)]),
+        ],
+        vec!["shared"],
+    ));
+    (a, sb, srv)
+}
+
+#[test]
+fn alias_request_never_selects_explicit_only_provider() {
+    let (a, sb, srv) = alias_fixture(|_| json_reply(chat_json("a-real", "from-a")));
+    for _ in 0..5 {
+        let res = chat(&client(), &srv.base, "ownerkey", auto_msg());
+        assert_eq!(res.status(), 200);
+    }
+    assert_eq!(sb.hits.load(Ordering::SeqCst), 0, "auto must never reach an explicit-only provider");
+    assert_eq!(a.hits.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn alias_failover_does_not_spill_onto_explicit_only_provider() {
+    // the eligible provider fails; auto must 5xx rather than fall over to sb
+    let (a, sb, srv) = alias_fixture(|_| error_reply(500, vec![]));
+    let res = chat(&client(), &srv.base, "ownerkey", auto_msg());
+    assert!(res.status().as_u16() >= 500, "got {}", res.status());
+    assert_eq!(a.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(sb.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn explicit_model_id_reaches_explicit_only_provider() {
+    let (a, sb, srv) = alias_fixture(|_| json_reply(chat_json("a-real", "from-a")));
+    let mut res = chat(&client(), &srv.base, "ownerkey", pin_msg("sb-model"));
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.body_mut().read_json::<serde_json::Value>().unwrap()["model"], "sb-model");
+    assert_eq!(sb.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(sb.requests.lock().unwrap()[0].body["model"], "sb/upstream");
+    assert_eq!(a.hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn explicit_match_on_shared_model_name_is_unchanged() {
+    // a pinned (non-alias) request still matches every provider carrying that
+    // exact public id, explicit-only ones included (sb is listed first here)
+    let (a, sb, srv) = alias_fixture(|_| error_reply(500, vec![]));
+    let res = chat(&client(), &srv.base, "ownerkey", pin_msg("shared"));
+    assert_eq!(res.status(), 200);
+    assert_eq!(sb.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(a.hits.load(Ordering::SeqCst), 0);
+}
+
+fn model_ids(srv: &Running) -> Vec<String> {
+    let mut res = client().get(&format!("{}/v1/models", srv.base)).header("authorization", "Bearer ownerkey").call().unwrap();
+    assert_eq!(res.status(), 200);
+    let v = res.body_mut().read_json::<serde_json::Value>().unwrap();
+    let mut ids: Vec<String> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn models_listing_is_independent_of_alias_eligibility() {
+    let build = |flag: bool| {
+        let a = mock_upstream(|_| json_reply(chat_json("m", "ok")));
+        let b = mock_upstream(|_| json_reply(chat_json("m", "ok")));
+        let mut pb = provider("b", &b.url, Status::Personal, vec![("shared", "b/shared", None), ("b-model", "b/up", None)]);
+        pb.alias_eligible = flag;
+        let srv = serve(config(
+            vec![provider("a", &a.url, Status::Personal, vec![("shared", "a/shared", None)]), pb],
+            vec!["shared"],
+        ));
+        let ids = model_ids(&srv);
+        (ids, a, b, srv)
+    };
+    let (eligible, ..) = build(true);
+    let (explicit, ..) = build(false);
+    assert_eq!(eligible, explicit);
+    assert_eq!(explicit, vec!["auto", "b-model", "shared"]);
 }

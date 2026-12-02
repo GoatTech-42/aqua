@@ -1,0 +1,12 @@
+[
+  {
+    "id": "sandbase",
+    "base_url": "https://api.sandbase.ai/v1",
+    "key_env": "SANDBASE_API_KEY",
+    "models": [
+      { "public": "deepseek/deepseek-v4.1-flash:free", "upstream": "deepseek/deepseek-v4.1-flash:free" }
+    ],
+    "status": "personal",
+    "alias_eligible": false
+  }
+]

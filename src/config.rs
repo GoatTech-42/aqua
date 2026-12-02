@@ -69,6 +69,10 @@ pub struct Provider {
     pub api_key: String,
     pub models: Vec<ModelEntry>,
     pub status: Status,
+    /// false = never a candidate for the "auto" alias; the provider is reached
+    /// only when a request names one of its public model ids. Registry
+    /// providers are true (unchanged behavior); file-defined ones default false.
+    pub alias_eligible: bool,
 }
 
 impl Provider {
@@ -424,7 +428,16 @@ fn parse_models_spec(spec: &str) -> Vec<ModelEntry> {
         .collect()
 }
 
+/// Loads config from the process environment. A bad AQUA_EXTRA_PROVIDERS_FILE
+/// aborts startup with a clear message; entries are never silently dropped.
 pub fn from_env() -> Config {
+    match try_from_env() {
+        Ok(c) => c,
+        Err(e) => panic!("aqua: invalid AQUA_EXTRA_PROVIDERS_FILE: {e}"),
+    }
+}
+
+pub fn try_from_env() -> Result<Config, String> {
     let env = |k: &str| std::env::var(k).ok();
     let mut keys = HashMap::new();
     parse_keys(env("AQUA_OWNER_KEYS"), Role::Owner, &mut keys);
@@ -438,7 +451,41 @@ pub fn from_env() -> Config {
             .collect::<Vec<_>>()
     };
     let meta = parse_model_meta(env("AQUA_MODEL_META"));
-    Config {
+    let extra = match env("AQUA_EXTRA_PROVIDERS_FILE") {
+        Some(path) if !path.trim().is_empty() => {
+            let text = std::fs::read_to_string(path.trim())
+                .map_err(|e| format!("cannot read {}: {e}", path.trim()))?;
+            parse_extra_providers(&text, |k| std::env::var(k).ok())?
+        }
+        _ => Vec::new(),
+    };
+    let mut providers: Vec<Provider> = REGISTRY
+            .iter()
+            .map(|p| {
+                let base_url = match p.base_url_env {
+                    Some(e) => env(e).unwrap_or_default(),
+                    None => p.base_url.to_string(),
+                };
+                let raw = match p.models_env.and_then(|e| env(e)) {
+                    Some(spec) => parse_models_spec(&spec),
+                    None => Vec::new(),
+                };
+                let models = sanitize_models(p.id, raw, &meta);
+                let status = env(&format!("AQUA_STATUS_{}", p.id.to_uppercase()))
+                    .and_then(|s| Status::parse(&s))
+                    .unwrap_or(Status::Off);
+                Provider {
+                    id: p.id.to_string(),
+                    base_url,
+                    api_key: if p.key_env.is_empty() {String::new()} else {env(p.key_env).unwrap_or_default()},
+                    models,
+                    status,
+                    alias_eligible: true,
+                }
+            })
+            .collect();
+    providers.extend(extra);
+    Ok(Config {
         auth_throttle: AuthThrottle::from_lookup(|name|env(name)),
         backoff: Backoff::from_lookup(|name| env(name)),
         connections: ConnectionLimits::from_lookup(|name| env(name)),
@@ -483,30 +530,171 @@ pub fn from_env() -> Config {
                 .map(|n| n.clamp(1, 60))
                 .map(std::time::Duration::from_secs),
         },
-        providers: REGISTRY
-            .iter()
-            .map(|p| {
-                let base_url = match p.base_url_env {
-                    Some(e) => env(e).unwrap_or_default(),
-                    None => p.base_url.to_string(),
-                };
-                let raw = match p.models_env.and_then(|e| env(e)) {
-                    Some(spec) => parse_models_spec(&spec),
-                    None => Vec::new(),
-                };
-                let models = sanitize_models(p.id, raw, &meta);
-                let status = env(&format!("AQUA_STATUS_{}", p.id.to_uppercase()))
-                    .and_then(|s| Status::parse(&s))
-                    .unwrap_or(Status::Off);
-                Provider {
-                    id: p.id.to_string(),
-                    base_url,
-                    api_key: if p.key_env.is_empty() {String::new()} else {env(p.key_env).unwrap_or_default()},
-                    models,
-                    status,
-                }
-            })
-            .collect(),
+        providers,
+    })
+}
+
+// ---- config-defined providers (AQUA_EXTRA_PROVIDERS_FILE) ----
+//
+// A JSON array of {id, base_url, key_env, models:[{public,upstream[,context]}],
+// status:"off|personal|friends", alias_eligible:bool}. The API key is never in
+// the file: it is read from the env var named by key_env. Unset file = the
+// compiled-in REGISTRY only. alias_eligible defaults to false here: a
+// file-defined provider is reached only by an explicit model id unless the
+// entry says otherwise. Any problem rejects the whole file (startup fails).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtraModel {
+    public: String,
+    upstream: String,
+    #[serde(default)]
+    context: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtraProvider {
+    id: String,
+    base_url: String,
+    key_env: String,
+    models: Vec<ExtraModel>,
+    status: String,
+    #[serde(default)]
+    alias_eligible: bool,
+}
+
+pub fn parse_extra_providers(
+    json: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<Provider>, String> {
+    let rows: Vec<ExtraProvider> =
+        serde_json::from_str(json).map_err(|e| format!("not a valid provider array: {e}"))?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (n, row) in rows.into_iter().enumerate() {
+        let id = row.id.trim().to_string();
+        let at = format!("entry {} (id {:?})", n, id);
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+            return Err(format!("{at}: id must be non-empty lowercase letters, digits, '-' or '_'"));
+        }
+        if REGISTRY.iter().any(|r| r.id == id) {
+            return Err(format!("{at}: id collides with a built-in provider"));
+        }
+        if !seen.insert(id.clone()) {
+            return Err(format!("{at}: duplicate id in file"));
+        }
+        if !row.base_url.starts_with("https://") || row.base_url.len() <= "https://".len() || row.base_url.contains(char::is_whitespace) {
+            return Err(format!("{at}: base_url must be an https:// URL"));
+        }
+        let key_env = row.key_env.trim();
+        if key_env.is_empty() || !key_env.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+            return Err(format!("{at}: key_env must name an environment variable (A-Z, 0-9, _)"));
+        }
+        let status = match Status::parse(&row.status) {
+            Some(s) => s,
+            None => return Err(format!("{at}: status must be off, personal or friends")),
+        };
+        if row.models.is_empty() {
+            return Err(format!("{at}: models must not be empty"));
+        }
+        let mut publics = HashSet::new();
+        let mut models = Vec::new();
+        for m in row.models {
+            let (public, upstream) = (m.public.trim().to_string(), m.upstream.trim().to_string());
+            if public.is_empty() || upstream.is_empty() {
+                return Err(format!("{at}: model public and upstream ids must be non-empty"));
+            }
+            if public.eq_ignore_ascii_case(AUTO_ALIAS) {
+                return Err(format!("{at}: model public id {public:?} is the reserved alias"));
+            }
+            if public.contains(&id) {
+                return Err(format!("{at}: public model id {public:?} must not carry the provider id"));
+            }
+            if !publics.insert(public.clone()) {
+                return Err(format!("{at}: duplicate public model id {public:?}"));
+            }
+            models.push(ModelEntry { public, upstream, context: m.context });
+        }
+        out.push(Provider {
+            id,
+            base_url: row.base_url.trim().to_string(),
+            api_key: lookup(key_env).unwrap_or_default(),
+            models,
+            status,
+            alias_eligible: row.alias_eligible,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod extra_provider_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    fn sandbase() -> Value {
+        json!({"id":"sandbase","base_url":"https://api.sandbase.ai/v1","key_env":"SANDBASE_API_KEY",
+            "models":[{"public":"deepseek/deepseek-v4.1-flash:free","upstream":"deepseek/deepseek-v4.1-flash:free"}],
+            "status":"personal","alias_eligible":false})
+    }
+    fn key(k: &str) -> Option<String> { (k == "SANDBASE_API_KEY").then(|| "sk-test".to_string()) }
+    fn load(v: Value) -> Result<Vec<Provider>, String> { parse_extra_providers(&v.to_string(), key) }
+
+    #[test]
+    fn sandbase_entry_loads_explicit_only_with_key_from_env() {
+        let v = load(json!([sandbase()])).unwrap();
+        assert_eq!(v.len(), 1);
+        let p = &v[0];
+        assert_eq!((p.id.as_str(), p.base_url.as_str(), p.api_key.as_str()), ("sandbase", "https://api.sandbase.ai/v1", "sk-test"));
+        assert_eq!(p.status, Status::Personal);
+        assert!(!p.alias_eligible);
+        assert_eq!(p.models.len(), 1);
+        assert_eq!(p.models[0].public, "deepseek/deepseek-v4.1-flash:free");
+        assert!(p.configured());
+    }
+    #[test]
+    fn alias_eligible_defaults_false_for_file_entries() {
+        let mut e = sandbase();
+        e.as_object_mut().unwrap().remove("alias_eligible");
+        assert!(!load(json!([e])).unwrap()[0].alias_eligible);
+        let mut e = sandbase();
+        e["alias_eligible"] = json!(true);
+        assert!(load(json!([e])).unwrap()[0].alias_eligible);
+    }
+    #[test]
+    fn missing_key_env_value_loads_but_provider_is_not_configured() {
+        let v = parse_extra_providers(&json!([sandbase()]).to_string(), |_| None).unwrap();
+        assert!(!v[0].configured());
+    }
+    #[test]
+    fn bad_files_are_rejected_loudly() {
+        let bad = |mutate: &dyn Fn(&mut Value), needle: &str| {
+            let mut e = sandbase();
+            mutate(&mut e);
+            let err = load(json!([e])).unwrap_err();
+            assert!(err.contains(needle), "{err} should mention {needle}");
+        };
+        let e = parse_extra_providers("not json", key).unwrap_err();
+        assert!(e.contains("not a valid provider array"));
+        bad(&|e| e["id"] = json!("openrouter"), "collides with a built-in");
+        bad(&|e| e["id"] = json!("Bad Id"), "id must be");
+        bad(&|e| e["base_url"] = json!("http://api.sandbase.ai/v1"), "https://");
+        bad(&|e| e["models"] = json!([]), "models must not be empty");
+        bad(&|e| e["status"] = json!("public"), "status");
+        bad(&|e| e["models"][0]["upstream"] = json!(""), "non-empty");
+        bad(&|e| e["models"][0]["public"] = json!("auto"), "reserved alias");
+        bad(&|e| e["models"][0]["public"] = json!("x-sandbase-y"), "provider id");
+        bad(&|e| e["models"] = json!([{"public":"a","upstream":"u"},{"public":"a","upstream":"v"}]), "duplicate public");
+        bad(&|e| e["typo"] = json!(1), "unknown field");
+        bad(&|e| e["key_env"] = json!("sandbase key"), "key_env");
+        let dup = load(json!([sandbase(), sandbase()])).unwrap_err();
+        assert!(dup.contains("duplicate id"), "{dup}");
+    }
+    #[test]
+    fn unset_file_var_changes_nothing() {
+        std::env::remove_var("AQUA_EXTRA_PROVIDERS_FILE");
+        let c = try_from_env().unwrap();
+        assert_eq!(c.providers.len(), REGISTRY.len());
+        assert!(c.providers.iter().all(|p| p.alias_eligible));
     }
 }
 
@@ -718,7 +906,7 @@ mod pollinations_config_tests {
     }
     #[test]
     fn pollinations_requires_nonempty_exact_binding_even_in_programmatic_configs() {
-        let mut p=Provider{id:"pollinations".into(),base_url:"https://text.pollinations.ai".into(),api_key:"accidental-stored-secret".into(),models:vec![],status:Status::Personal};
+        let mut p=Provider{id:"pollinations".into(),base_url:"https://text.pollinations.ai".into(),api_key:"accidental-stored-secret".into(),models:vec![],status:Status::Personal, alias_eligible: true,};
         assert!(!p.configured());
         p.models=vec![ModelEntry{public:"gpt-oss-20b".into(),upstream:"openai-fast".into(),context:None}];
         assert!(p.configured());
