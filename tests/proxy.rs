@@ -124,6 +124,7 @@ fn provider(id: &str, url: &str, status: Status) -> Provider {
             context: None,
         }],
         status,
+        alias_eligible: true,
     }
 }
 

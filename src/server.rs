@@ -1162,11 +1162,12 @@ fn route_candidates<'a>(shared: &'a Shared, requested: &str, strict: bool, role:
     {
         let health = shared.health.lock().unwrap();
         let now = Instant::now();
+        let via_alias = requested == ALIAS;
         let mut push_model = |name: &str| {
             let mut fresh: Vec<(&crate::config::Provider, &crate::config::ModelEntry)> = Vec::new();
             let mut cooled: Vec<(_, Instant)> = Vec::new();
             let mut deferred: Vec<(&crate::config::Provider, &crate::config::ModelEntry)> = Vec::new();
-            for p in shared.config.providers.iter().filter(eligible) {
+            for p in shared.config.providers.iter().filter(eligible).filter(|p| !via_alias || p.alias_eligible) {
                 for m in p.models.iter().filter(|m| m.public == name && route_model_serving(&shared.config,p,m,role)) {
                     match health.get(p.id.as_str()) {
                         Some(cd) if cd.until > now => {
@@ -1215,7 +1216,7 @@ fn model_health(shared:&Shared, model:&str, strict:bool, role:Role) -> Value {
     let routes=shared.config.providers.iter().filter(|p|route_serving(p,role,strict,openrouter_ok))
         .flat_map(|p|p.models.iter().filter(move |m|route_model_serving(&shared.config,p,m,role))
             .map(move |m|(p,m)))
-        .filter(|(_,m)|if model==ALIAS {shared.config.auto_shortlist.contains(&m.public)}else{m.public==model})
+        .filter(|(p,m)|if model==ALIAS {p.alias_eligible && shared.config.auto_shortlist.contains(&m.public)}else{m.public==model})
         .map(|(p,m)|(p.id.as_str(),m.public.as_str(),m.upstream.as_str()));
     shared.observations.lock().unwrap().aggregate(routes)
 }
@@ -1309,11 +1310,12 @@ fn chat(stream: &mut TcpStream, shared: &Shared, req: &Request, entry: &crate::c
     {
         let health = shared.health.lock().unwrap();
         let now = Instant::now();
+        let via_alias = requested == ALIAS;
         let mut push_model = |name: &str| {
             let mut fresh: Vec<(&crate::config::Provider, &crate::config::ModelEntry)> = Vec::new();
             let mut cooled: Vec<(_, Instant)> = Vec::new();
             let mut deferred: Vec<(&crate::config::Provider, &crate::config::ModelEntry)> = Vec::new();
-            for p in shared.config.providers.iter().filter(eligible) {
+            for p in shared.config.providers.iter().filter(eligible).filter(|p| !via_alias || p.alias_eligible) {
                 for m in p.models.iter().filter(|m| m.public == name && chat_model_eligible(&p.id,&m.upstream)) {
                     if entry.role != Role::Owner && shared.config.spend.restricted(&m.public) { continue; }
                     match health.get(p.id.as_str()) {
@@ -2231,7 +2233,7 @@ mod reviewer_regressions {
         write!(c,"\r\n{body}").unwrap();let mut out=String::new();c.read_to_string(&mut out).unwrap();worker.join().unwrap();out
     }
     fn browser_provider(id:&str,status:Status,model:&str,url:&str)->crate::config::Provider {
-        crate::config::Provider{id:id.into(),status,api_key:"secret-not-client".into(),base_url:url.into(),models:vec![crate::config::ModelEntry{public:model.into(),upstream:format!("raw-{model}"),context:None}]}
+        crate::config::Provider{id:id.into(),status,api_key:"secret-not-client".into(),base_url:url.into(),models:vec![crate::config::ModelEntry{public:model.into(),upstream:format!("raw-{model}"),context:None}], alias_eligible: true}
     }
     #[test]
     fn session_models_reuses_roles_and_never_shares_zro_or_personal_bindings() {
@@ -2659,7 +2661,7 @@ mod fastest_dispatch_tests {
         for (id,millis) in [("slow",100),("fast",20)] {
             let listener=TcpListener::bind("127.0.0.1:0").unwrap();let url=format!("http://{}",listener.local_addr().unwrap());let tx=tx.clone();
             thread::spawn(move||{let(mut socket,_)=listener.accept().unwrap();let _=read_request(&mut socket);tx.send(id).unwrap();let body=r#"{"model":"private","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#;write!(socket,"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",body.len()).unwrap();});
-            providers.push(crate::config::Provider{id:id.into(),base_url:url,api_key:"fixture".into(),status:Status::Friends,models:vec![crate::config::ModelEntry{public:"same".into(),upstream:"private".into(),context:None}]});
+            providers.push(crate::config::Provider{id:id.into(),base_url:url,api_key:"fixture".into(),status:Status::Friends,models:vec![crate::config::ModelEntry{public:"same".into(),upstream:"private".into(),context:None}], alias_eligible: true,});
             let _=millis;
         }
         let mut state=Arc::try_unwrap(keys_shared()).ok().unwrap();state.config.providers=providers;let state=Arc::new(state);
@@ -2678,7 +2680,7 @@ mod live_port_tests {
     fn response_body(response:&str)->Value{serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()}
 
     fn bp(id:&str,status:Status,model:&str,url:&str)->crate::config::Provider {
-        crate::config::Provider{id:id.into(),status,api_key:"secret-not-client".into(),base_url:url.into(),models:vec![crate::config::ModelEntry{public:model.into(),upstream:format!("raw-{model}"),context:None}]}
+        crate::config::Provider{id:id.into(),status,api_key:"secret-not-client".into(),base_url:url.into(),models:vec![crate::config::ModelEntry{public:model.into(),upstream:format!("raw-{model}"),context:None}], alias_eligible: true}
     }
 
     #[test]
@@ -3054,6 +3056,7 @@ mod json_false_success_regressions {
             base_url: url, models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-chat-upstream".into(), context: None,
             }],
+            alias_eligible: true,
         }
     }
 
@@ -3184,7 +3187,7 @@ mod json_envelope_edge_tests {
             id: "inferbase".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: url, models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-chat-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         set_cooldown(&state, "inferbase", 60, false);
         Arc::new(state)
@@ -3269,7 +3272,7 @@ mod sse_commit_health_tests {
         let mk = |id: &str, base_url: String| crate::config::Provider {
             id: id.into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url, models: vec![crate::config::ModelEntry {
-                public: "fixture-chat".into(), upstream: "fixture-chat-upstream".into(), context: None }],
+                public: "fixture-chat".into(), upstream: "fixture-chat-upstream".into(), context: None }], alias_eligible: true,
         };
         state.config.providers = vec![mk("inferbase", primary)];
         if let Some(url) = fallback { state.config.providers.push(mk("orcarouter", url)); }
@@ -3842,7 +3845,7 @@ mod transport_deadline_tests {
             id: "nim".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: url, models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "z-ai/glm-5.3-flash".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         Arc::new(state)
     }
@@ -3886,6 +3889,7 @@ mod transport_deadline_tests {
             base_url: url, models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-chat-upstream".into(), context: None,
             }],
+            alias_eligible: true,
         }
     }
 
@@ -4118,7 +4122,7 @@ mod permit_lifetime_tests {
             id: provider.into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: url, models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: upstream_model.into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         Arc::new(state)
     }
@@ -4331,7 +4335,7 @@ const STREAM_BODY: &str = r#"{"model":"fixture-chat","messages":[{"role":"user",
             id: provider.into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: url, models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: upstream_model.into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         (Arc::new(state), spend_path)
     }
@@ -4435,7 +4439,7 @@ const STREAM_BODY: &str = r#"{"model":"fixture-chat","messages":[{"role":"user",
             id: "zai".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: url, models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-chat-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         Arc::new(state)
     }
@@ -4875,7 +4879,7 @@ mod cooldown_lock_tests {
             id: "zai".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: url, models: models.iter().map(|m| crate::config::ModelEntry {
                 public: (*m).to_string(), upstream: format!("{m}-upstream"), context: None,
-            }).collect(),
+            }).collect(), alias_eligible: true,
         }];
         Arc::new(state)
     }
@@ -5302,7 +5306,7 @@ mod framing_matrix_tests {
             api_key: "offline-synthetic".into(), base_url: upstream.url.clone(),
             models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         let state = Arc::new(state);
         let cookie = state.auth.create_session("luke", Role::Owner).unwrap();
@@ -5381,7 +5385,7 @@ mod framing_matrix_tests {
             api_key: "offline-synthetic".into(), base_url: upstream.url.clone(),
             models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         let shared = Arc::new(shared);
         let cookie = shared.auth.create_session("luke", Role::Owner).unwrap();
@@ -5479,7 +5483,7 @@ mod framing_matrix_tests {
             id: "inferbase".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: upstream.url.clone(), models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         let state = Arc::new(state);
         let cookie = state.auth.create_session("luke", Role::Owner).unwrap();
@@ -5518,7 +5522,7 @@ mod framing_matrix_tests {
             id: "inferbase".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: upstream.url.clone(), models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         let state = Arc::new(state);
         let cookie = state.auth.create_session("luke", Role::Owner).unwrap();
@@ -5584,7 +5588,7 @@ mod framing_matrix_tests {
             id: "inferbase".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: upstream.url.clone(), models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         let state = Arc::new(state);
         let cookie = state.auth.create_session("luke", Role::Owner).unwrap();
@@ -5632,7 +5636,7 @@ mod framing_matrix_tests {
             id: "inferbase".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: upstream.url.clone(), models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         let state = Arc::new(state);
         let cookie = state.auth.create_session("luke", Role::Owner).unwrap();
@@ -5712,7 +5716,7 @@ mod framing_matrix_tests {
             id: "inferbase".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: upstream.url.clone(), models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         let state = Arc::new(state);
         let cookie = state.auth.create_session("luke", Role::Owner).unwrap();
@@ -5772,7 +5776,7 @@ mod framing_matrix_tests {
             id: "inferbase".into(), status: Status::Personal, api_key: "offline-synthetic".into(),
             base_url: upstream.url.clone(), models: vec![crate::config::ModelEntry {
                 public: "fixture-chat".into(), upstream: "fixture-upstream".into(), context: None,
-            }],
+            }], alias_eligible: true,
         }];
         let state = Arc::new(state);
         let cookie = state.auth.create_session("luke", Role::Owner).unwrap();
@@ -6679,7 +6683,7 @@ mod json_body_cap_tests {
         state.config.upstream_idle=idle;
         state.config.providers=vec![crate::config::Provider {
             id:"inferbase".into(),status:Status::Personal,api_key:"offline-synthetic".into(),base_url:url,
-            models:vec![crate::config::ModelEntry {public:"fixture-chat".into(),upstream:"cap-upstream".into(),context:None}],
+            models:vec![crate::config::ModelEntry {public:"fixture-chat".into(),upstream:"cap-upstream".into(),context:None}], alias_eligible: true,
         }];
         if cooled {set_cooldown(&state,"inferbase",60,false);}
         if let Some(url)=backup {
@@ -6825,7 +6829,7 @@ mod openrouter_predispatch_tests {
         state.config.providers=vec![crate::config::Provider {
             id:"openrouter".into(),status:Status::Friends,api_key:"offline-synthetic".into(),base_url:url,
             models:vec![crate::config::ModelEntry {public:"fixture-chat".into(),
-                upstream:"cohere/north-mini-code:free".into(),context:if missing_bound {None}else{Some(100)}}],
+                upstream:"cohere/north-mini-code:free".into(),context:if missing_bound {None}else{Some(100)}}], alias_eligible: true,
         }];
         let state=Arc::new(state);
         let cookie=state.auth.create_session("sam",Role::Friend).unwrap();
@@ -6938,8 +6942,8 @@ mod openrouter_atomic_admission_controls {
         });
         let (mut s,_,m,path)=state(true,true,1);
         s.spend.lock().unwrap().change(|l|l.admit_account("openrouter",&chrono_day(),"other",true,&m.upstream,1,1,1,3,10)).unwrap();
-        s.config.providers=vec![crate::config::Provider {id:"openrouter".into(),status:Status::Personal,api_key:"synthetic".into(),base_url:format!("http://{}",denied.local_addr().unwrap()),models:vec![m.clone()]},
-            crate::config::Provider {id:"inferbase".into(),status:Status::Personal,api_key:"synthetic".into(),base_url:url,models:vec![m]}];
+        s.config.providers=vec![crate::config::Provider {id:"openrouter".into(),status:Status::Personal,api_key:"synthetic".into(),base_url:format!("http://{}",denied.local_addr().unwrap()),models:vec![m.clone()], alias_eligible: true,},
+            crate::config::Provider {id:"inferbase".into(),status:Status::Personal,api_key:"synthetic".into(),base_url:url,models:vec![m], alias_eligible: true,}];
         let s=Arc::new(s);let cookie=s.auth.create_session("luke",Role::Owner).unwrap();
         let response=browser_api(s.clone(),"POST","/v1/chat/completions",&cookie,Some("https://aqua.test"),"same-site",None,
             r#"{"model":"fixture-chat","messages":[{"role":"user","content":"offline"}]}"#);
@@ -6962,7 +6966,7 @@ mod lowest_provider_route_tests {
         crate::config::Provider{id:id.into(),base_url:url.into(),api_key:"fixture".into(),status:Status::Personal,
             models:vec![crate::config::ModelEntry{public:"same".into(),upstream:match id {
                 "hmsrelay"=>"deepseek-v4.1-flash-free","sambanova"=>"gemma-4-31B-it","nextrouter"=>"grok-4.7",_=>"private"
-            }.into(),context:None}]}
+            }.into(),context:None}], alias_eligible: true}
     }
     #[test]
     fn lowest_tier_overrides_fast_latency_and_soft_cooldown_but_preserves_model_pin() {
@@ -7093,7 +7097,7 @@ mod migration_r4_transport_tests {
     use super::*;
     use super::reviewer_regressions::{keys_shared,browser_api};
     fn provider(id:&str,status:Status,public:&str,url:&str)->crate::config::Provider {
-        crate::config::Provider{id:id.into(),base_url:url.into(),api_key:"synthetic".into(),status,models:vec![crate::config::ModelEntry{public:public.into(),upstream:"grok-4.7".into(),context:None}]}
+        crate::config::Provider{id:id.into(),base_url:url.into(),api_key:"synthetic".into(),status,models:vec![crate::config::ModelEntry{public:public.into(),upstream:"grok-4.7".into(),context:None}], alias_eligible: true}
     }
     fn bounded_accept(listener:TcpListener)->TcpStream {
         listener.set_nonblocking(true).unwrap();let until=Instant::now()+Duration::from_secs(5);
@@ -7161,7 +7165,7 @@ mod pollinations_route_tests {
     use super::reviewer_regressions::keys_shared;
     fn route()->crate::config::Provider {
         crate::config::Provider{id:"pollinations".into(),base_url:"https://text.pollinations.ai".into(),api_key:String::new(),
-            status:Status::Friends,models:vec![crate::config::ModelEntry{public:"gpt-oss-20b".into(),upstream:"openai-fast".into(),context:None}]}
+            status:Status::Friends,models:vec![crate::config::ModelEntry{public:"gpt-oss-20b".into(),upstream:"openai-fast".into(),context:None}], alias_eligible: true}
     }
     #[test]
     fn anonymous_route_serves_only_owner_and_remains_below_normal_bindings() {
