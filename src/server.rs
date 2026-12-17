@@ -1692,7 +1692,7 @@ fn trial_model(provider:&str,model:&str)->bool {
     match provider {
         "sambanova"=>model=="gemma-4-31B-it",
         "logfare"=>matches!(model,"qwen-3.8-27b"|"deepseek-v4.1-flash-1017"|"glm-5.3-flash"|"glm-5.3"|"kimi-k2.6"|"kimi-k2.7-code"),
-        "nim"=>matches!(model,"z-ai/glm-5.3-flash"|"minimaxai/minimax-m3.1-flash"|"mistralai/mistral-large-4-1t-a52b"|"stepfun-ai/step-5-preview"|"nvidia/nemotron-3-ultra-550b-a55b"|"nvidia/nemotron-3.5-super-vl-120b-a12b"|"nvidia/nemotron-3.5-lightning-30b-a3b"),
+        "nim"=>matches!(model,"moonshotai/kimi-k3.1-pro"|"z-ai/glm-5.3-flash"|"minimaxai/minimax-m3.1-flash"|"mistralai/mistral-large-4-1t-a52b"|"stepfun-ai/step-5-preview"|"nvidia/nemotron-3-ultra-550b-a55b"|"nvidia/nemotron-3.5-super-vl-120b-a12b"|"nvidia/nemotron-3.5-lightning-30b-a3b"),
         "radeon"=>matches!(model,"GLM-5.3-Flash"|"MiMo-V2.6-Flash"|"DeepSeek-V4.1-Flash"|"DeepSeek-V4-Flash"|"Qwen3.8-27B"),
         _=>false,
     }
@@ -2888,6 +2888,64 @@ mod live_port_tests {
         assert_eq!(f["candidates"].as_array().unwrap().iter().map(|v|v["provider"].as_str().unwrap()).collect::<Vec<_>>(),vec!["inferbase"]);
         assert_eq!(model_health(&state,"shared-model",false,Role::Owner)["eligible_routes"],4);
         assert_eq!(model_health(&state,"shared-model",false,Role::Friend)["eligible_routes"],1);
+    }
+
+    #[test]
+    fn kimi_nim_owner_resolve_and_dispatch_exact_text_route() {
+        const ALIAS: &str = "kimi-k3.1-pro";
+        const NIM_ID: &str = "moonshotai/kimi-k3.1-pro";
+        let nim = TcpListener::bind("127.0.0.1:0").unwrap();
+        let logfare = TcpListener::bind("127.0.0.1:0").unwrap();
+        nim.set_nonblocking(true).unwrap();
+        logfare.set_nonblocking(true).unwrap();
+        let mut state = Arc::try_unwrap(keys_shared()).ok().unwrap();
+        let mut exact = bp("nim", Status::Personal, ALIAS, &format!("http://{}", nim.local_addr().unwrap()));
+        exact.models[0].upstream = NIM_ID.into();
+        let mut old = bp("logfare", Status::Personal, ALIAS, &format!("http://{}", logfare.local_addr().unwrap()));
+        old.models[0].upstream = ALIAS.into();
+        state.config.providers = vec![old, exact];
+        let state = Arc::new(state);
+        let routes = resolve_model(&state, ALIAS, false, Role::Owner);
+        assert_eq!(routes["known"], true);
+        assert_eq!(routes["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(routes["candidates"][0]["provider"], "nim");
+        assert_eq!(routes["candidates"][0]["upstream"], NIM_ID);
+        assert_eq!(resolve_model(&state, ALIAS, true, Role::Owner)["known"], false);
+        assert_eq!(resolve_model(&state, ALIAS, false, Role::Friend)["known"], false);
+        let owner = state.auth.create_session("luke", Role::Owner).unwrap();
+        let send = |body| browser_api(state.clone(), "POST", "/v1/chat/completions", &owner,
+            Some("https://aqua.test"), "same-site", None, body);
+        let media = send(r#"{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":[{"type":"text","text":"fixture"}]}]}"#);
+        assert!(media.starts_with("HTTP/1.1 503"), "{media}");
+        assert!(matches!(nim.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match nim.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "missing NIM dispatch");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept NIM fixture: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = read_request(&mut socket).unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/chat/completions");
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["model"], NIM_ID);
+            assert_eq!(body["messages"][0]["content"], "offline fixture");
+            assert_eq!(body["max_tokens"], 16);
+            let reply = r#"{"id":"offline-chat","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"offline result"},"finish_reason":"stop"}]}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        });
+        let text = send(r#"{"model":"kimi-k3.1-pro","messages":[{"role":"user","content":"offline fixture"}],"max_tokens":16}"#);
+        worker.join().unwrap();
+        assert!(text.starts_with("HTTP/1.1 200") && text.contains("offline result"), "{text}");
+        assert!(matches!(logfare.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]
